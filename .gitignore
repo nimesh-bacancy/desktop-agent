@@ -1,6 +1,6 @@
 # Build outputs (PyInstaller)
 build/
-dist/
+# dist/
 
 # Runtime
 config.json
