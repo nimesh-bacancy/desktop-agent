@@ -1,0 +1,18 @@
+# Build outputs (PyInstaller)
+build/
+dist/
+
+# Runtime
+config.json
+WorkPulse.log
+workpulse_queue.db
+pending_screenshots/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/

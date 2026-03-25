@@ -1,0 +1,7 @@
+{
+  "api_url": "http://localhost:8001/api/v1",
+  "token": null,
+  "attendance_id": null,
+  "email": null,
+  "password": null
+}
