@@ -1,5 +1,5 @@
 {
-  "api_url": "http://localhost:8001/api/v1",
+  "api_url": "https://api.projectsoftware.com/api/v1",
   "token": null,
   "attendance_id": null,
   "email": null,

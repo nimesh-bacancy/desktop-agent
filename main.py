@@ -9,8 +9,10 @@ import time
 import json
 import re
 import random
+import secrets
 import threading
 import requests
+import pyotp
 import socket
 import tempfile
 
@@ -21,7 +23,6 @@ except ImportError:
     SSL_VERIFY = True
 import shutil
 import tkinter as tk
-from tkinter import messagebox, ttk
 from datetime import datetime
 import subprocess
 from pynput import mouse, keyboard
@@ -40,6 +41,7 @@ except Exception:
 if sys.platform == "win32":
     import win32gui
     import win32process
+    import msvcrt
 if sys.platform == "linux":
     try:
         from Xlib import X, display as XDisplay
@@ -47,6 +49,12 @@ if sys.platform == "linux":
         HAS_XLIB = True
     except ImportError:
         HAS_XLIB = False
+
+try:
+    import fcntl
+    _HAS_FCNTL = True
+except ImportError:
+    _HAS_FCNTL = False
 
 try:
     _agent_dir = os.path.dirname(os.path.abspath(__file__))
@@ -71,11 +79,22 @@ except ImportError:
 PULSE_INTERVAL   = 15    # seconds between regular heartbeat pulses
 STATUS_INTERVAL  = 30    # seconds between clock-in status checks
 DRAIN_INTERVAL   = 60    # seconds between offline queue drain attempts
-SCREENSHOT_MIN   = 5 * 60
-SCREENSHOT_MAX   = 10 * 60
+# Random interval between captures (seconds), inclusive — uniform in [MIN, MAX]
+SCREENSHOT_MIN   = 2 * 60
+SCREENSHOT_MAX   = 5 * 60
 IDLE_MIN         = 3 * 60
 IDLE_MAX         = 5 * 60
+
+# Default API root (production). Override: env WORKPULSE_API_URL, or config.json / login field.
+DEFAULT_API_BASE = os.environ.get(
+    "WORKPULSE_API_URL", "https://api.projectsoftware.com/api/v1"
+).rstrip("/")
 # ─────────────────────────────────────────────────────────────────────────────
+
+_current_agent: list = [None]  # [DesktopAgent]
+_agent_stop_sent: list = [False]
+_agent_shell_bootstrapped: list = [False]  # single IPC / pump / tray / status window
+_tray_icon_ref: list = [None]  # pystray.Icon — stopped only from DesktopAgent.stop() (full exit)
 
 def setup_logging(base_dir: str = ""):
     log_file = os.path.join(base_dir or "", "WorkPulse.log") if base_dir else "WorkPulse.log"
@@ -94,41 +113,413 @@ def setup_logging(base_dir: str = ""):
     logging.info("--- WorkPulse Agent Started ---")
 
 
-# ─── Login Dialog ─────────────────────────────────────────────────────────────
+def _totp_secret_usable(secret: Optional[str]) -> bool:
+    """True if the string is a valid TOTP seed (base32). Empty or garbage → False."""
+    if not secret or not str(secret).strip():
+        return False
+    try:
+        pyotp.TOTP(str(secret).strip().replace(" ", "")).now()
+        return True
+    except Exception:
+        return False
+
+
+# ─── Styled modals (match WorkPulse login chrome) ────────────────────────────
+_WPB_BG = "#eef2ff"
+_WPB_CARD = "#ffffff"
+_WPB_INK = "#0f172a"
+_WPB_MUTED = "#64748b"
+
+
+def _workpulse_stripe_row(parent: tk.Widget) -> None:
+    stripe = tk.Frame(parent, height=5, bg=_WPB_BG)
+    stripe.pack(fill="x")
+    for hex_c in ("#22d3ee", "#a78bfa", "#34d399", "#fb923c"):
+        tk.Frame(stripe, bg=hex_c, height=5).pack(side="left", fill="both", expand=True)
+
+
+def show_workpulse_alert(
+    parent: tk.Misc,
+    title: str,
+    message: str,
+    kind: str = "error",
+) -> None:
+    """
+    Modal alert using the same visual language as the sign-in screen.
+    kind: 'error' | 'warning' | 'info'
+    """
+    if kind == "warning":
+        header_bg, sub_fg = "#d97706", "#fef3c7"
+    elif kind == "info":
+        header_bg, sub_fg = "#6366f1", "#c7d2fe"
+    else:
+        header_bg, sub_fg = "#dc2626", "#fecaca"
+
+    win = tk.Toplevel(parent)
+    win.title(title)
+    win.geometry("440x320")
+    win.resizable(False, False)
+    win.configure(bg=_WPB_BG)
+    win.transient(parent)
+    win.attributes("-topmost", True)
+    try:
+        win.grab_set()
+    except Exception:
+        pass
+
+    container = tk.Frame(win, bg=_WPB_BG)
+    container.pack(fill="both", expand=True)
+
+    header = tk.Frame(container, bg=header_bg, height=88)
+    header.pack(fill="x")
+    header.pack_propagate(False)
+    tk.Label(
+        header,
+        text=title,
+        font=("Helvetica", 18, "bold"),
+        fg="#ffffff",
+        bg=header_bg,
+        wraplength=400,
+        justify="left",
+    ).pack(anchor="w", padx=22, pady=(20, 4))
+    _sub = (
+        "Please check the details below"
+        if kind == "error"
+        else "Heads up"
+        if kind == "warning"
+        else "WorkPulse"
+    )
+    tk.Label(
+        header,
+        text=_sub,
+        font=("Helvetica", 10),
+        fg=sub_fg,
+        bg=header_bg,
+    ).pack(anchor="w", padx=22, pady=(0, 14))
+
+    _workpulse_stripe_row(container)
+
+    body = tk.Frame(container, bg=_WPB_BG)
+    body.pack(fill="both", expand=True, padx=20, pady=(16, 18))
+
+    card = tk.Frame(body, bg=_WPB_CARD, highlightbackground="#c7d2fe", highlightthickness=1)
+    card.pack(fill="both", expand=True)
+    inner = tk.Frame(card, bg=_WPB_CARD, padx=20, pady=20)
+    inner.pack(fill="both", expand=True)
+
+    tk.Label(
+        inner,
+        text=message,
+        font=("Helvetica", 11),
+        fg=_WPB_INK if kind != "error" else "#7f1d1d",
+        bg=_WPB_CARD,
+        wraplength=360,
+        justify="left",
+        anchor="nw",
+    ).pack(fill="both", expand=True)
+
+    def _close() -> None:
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+
+    if kind == "info":
+        _ok_bg, _ok_ab = "#6366f1", "#4f46e5"
+    elif kind == "warning":
+        _ok_bg, _ok_ab = "#d97706", "#b45309"
+    else:
+        _ok_bg, _ok_ab = "#dc2626", "#b91c1c"
+    tk.Button(
+        inner,
+        text="OK",
+        font=("Helvetica", 11, "bold"),
+        fg="#ffffff",
+        bg=_ok_bg,
+        activebackground=_ok_ab,
+        activeforeground="#ffffff",
+        relief="flat",
+        cursor="hand2",
+        pady=10,
+        command=_close,
+    ).pack(fill="x", pady=(16, 0))
+
+    win.protocol("WM_DELETE_WINDOW", _close)
+    win.after_idle(lambda: (win.lift(), win.focus_force()))
+    parent.update_idletasks()
+    win.wait_window()
+
+
+def ask_workpulse_totp(parent: tk.Misc) -> Optional[str]:
+    """Modal 6-digit code entry; returns digits only or None if cancelled."""
+    result: list = [None]
+
+    win = tk.Toplevel(parent)
+    win.title("WorkPulse — Two-step verification")
+    win.geometry("420x340")
+    win.resizable(False, False)
+    win.configure(bg=_WPB_BG)
+    win.transient(parent)
+    win.attributes("-topmost", True)
+    try:
+        win.grab_set()
+    except Exception:
+        pass
+
+    header_bg = "#6366f1"
+    container = tk.Frame(win, bg=_WPB_BG)
+    container.pack(fill="both", expand=True)
+
+    header = tk.Frame(container, bg=header_bg, height=92)
+    header.pack(fill="x")
+    header.pack_propagate(False)
+    tk.Label(
+        header,
+        text="Two-step verification",
+        font=("Helvetica", 20, "bold"),
+        fg="#ffffff",
+        bg=header_bg,
+    ).pack(anchor="w", padx=24, pady=(22, 0))
+    tk.Label(
+        header,
+        text="Enter the 6-digit code from your authenticator app",
+        font=("Helvetica", 11),
+        fg="#c7d2fe",
+        bg=header_bg,
+    ).pack(anchor="w", padx=24, pady=(6, 0))
+
+    _workpulse_stripe_row(container)
+
+    body = tk.Frame(container, bg=_WPB_BG)
+    body.pack(fill="both", expand=True, padx=20, pady=(16, 20))
+
+    card = tk.Frame(body, bg=_WPB_CARD, highlightbackground="#c7d2fe", highlightthickness=1)
+    card.pack(fill="both", expand=True)
+    inner = tk.Frame(card, bg=_WPB_CARD, padx=22, pady=22)
+    inner.pack(fill="both", expand=True)
+
+    hint = tk.Label(
+        inner,
+        text="Same code you use when signing in on the website.",
+        font=("Helvetica", 10),
+        fg=_WPB_MUTED,
+        bg=_WPB_CARD,
+        wraplength=360,
+        justify="left",
+    )
+    hint.pack(anchor="w", pady=(0, 12))
+
+    err_var = tk.StringVar(value="")
+
+    def _validate_p(proposed: str) -> bool:
+        return proposed == "" or (proposed.isdigit() and len(proposed) <= 6)
+
+    vcmd = (win.register(_validate_p), "%P")
+    entry = tk.Entry(
+        inner,
+        font=("Helvetica", 22, "bold"),
+        relief="flat",
+        bg="#f8fafc",
+        fg=_WPB_INK,
+        insertbackground=_WPB_INK,
+        highlightthickness=2,
+        highlightbackground="#e2e8f0",
+        highlightcolor="#818cf8",
+        bd=0,
+        justify="center",
+        width=10,
+        validate="key",
+        validatecommand=vcmd,
+    )
+    entry.pack(fill="x", ipady=8, pady=(0, 8))
+    entry.focus_set()
+
+    err_lbl = tk.Label(inner, textvariable=err_var, font=("Helvetica", 10), fg="#dc2626", bg=_WPB_CARD)
+    err_lbl.pack(anchor="w", pady=(0, 12))
+
+    btn_row = tk.Frame(inner, bg=_WPB_CARD)
+    btn_row.pack(fill="x")
+
+    def _cancel() -> None:
+        result[0] = None
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+
+    def _submit() -> None:
+        raw = "".join(entry.get().strip().split())
+        if len(raw) == 6 and raw.isdigit():
+            result[0] = raw
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            win.destroy()
+        else:
+            err_var.set("Enter exactly 6 digits (no spaces).")
+
+    tk.Button(
+        btn_row,
+        text="Cancel",
+        font=("Helvetica", 11, "bold"),
+        fg="#475569",
+        bg="#e2e8f0",
+        activebackground="#cbd5e1",
+        activeforeground="#334155",
+        relief="flat",
+        cursor="hand2",
+        pady=10,
+        command=_cancel,
+    ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+    tk.Button(
+        btn_row,
+        text="Verify",
+        font=("Helvetica", 11, "bold"),
+        fg="#ffffff",
+        bg="#10b981",
+        activebackground="#059669",
+        activeforeground="#ffffff",
+        relief="flat",
+        cursor="hand2",
+        pady=10,
+        command=_submit,
+    ).pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+    entry.bind("<Return>", lambda e: _submit())
+    win.protocol("WM_DELETE_WINDOW", _cancel)
+    win.after_idle(lambda: (win.lift(), win.focus_force()))
+    parent.update_idletasks()
+    win.wait_window()
+    return result[0]
+
+
 class LoginDialog:
+    _BG = "#eef2ff"
+    _HEADER = "#6366f1"
+    _CARD = "#ffffff"
+    _INK = "#0f172a"
+    _MUTED = "#64748b"
+    _ENTRY_BG = "#f8fafc"
+    _ENTRY_BORDER = "#e2e8f0"
+    _ACCENT_FOCUS = "#818cf8"
+
     def __init__(self, on_login_success, root: Optional[tk.Tk] = None):
         self.on_login_success = on_login_success
         self.root = root if root is not None else tk.Tk()
-        self.root.title("WorkPulse - Login")
-        self.root.geometry("400x350")
+        self.root.title("WorkPulse — Sign in")
+        self.root.geometry("460x560")
         self.root.resizable(False, False)
+        self.root.configure(bg=self._BG)
 
-        style = ttk.Style()
-        style.configure("TLabel", font=("Helvetica", 10))
-        style.configure("TButton", font=("Helvetica", 10, "bold"), padding=6)
+        container = tk.Frame(self.root, bg=self._BG)
+        container.pack(fill="both", expand=True)
 
-        frame = ttk.Frame(self.root, padding="30")
-        frame.pack(expand=True, fill="both")
+        header = tk.Frame(container, bg=self._HEADER, height=96)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        tk.Label(
+            header,
+            text="WorkPulse",
+            font=("Helvetica", 22, "bold"),
+            fg="#ffffff",
+            bg=self._HEADER,
+        ).pack(anchor="w", padx=26, pady=(22, 0))
+        tk.Label(
+            header,
+            text="Desktop time tracking — sign in to connect",
+            font=("Helvetica", 11),
+            fg="#c7d2fe",
+            bg=self._HEADER,
+        ).pack(anchor="w", padx=26, pady=(6, 0))
 
-        ttk.Label(frame, text="WorkPulse Desktop Agent",
-                  font=("Helvetica", 14, "bold"), foreground="#4f46e5").pack(pady=(0, 20))
+        stripe = tk.Frame(container, height=5, bg=self._BG)
+        stripe.pack(fill="x")
+        for hex_c in ("#22d3ee", "#a78bfa", "#34d399", "#fb923c"):
+            tk.Frame(stripe, bg=hex_c, height=5).pack(side="left", fill="both", expand=True)
 
-        ttk.Label(frame, text="Backend API URL:").pack(anchor="w")
-        self.api_entry = ttk.Entry(frame, width=40)
-        # Default to localhost for local dev; use production URL for deployed backend
-        default_url = "https://api.projectsoftware.com/api/v1"
-        self.api_entry.insert(0, default_url)
-        self.api_entry.pack(pady=(0, 10))
+        body = tk.Frame(container, bg=self._BG)
+        body.pack(fill="both", expand=True, padx=22, pady=(12, 22))
 
-        ttk.Label(frame, text="Email Address:").pack(anchor="w")
-        self.email_entry = ttk.Entry(frame, width=40)
-        self.email_entry.pack(pady=(0, 10))
+        card = tk.Frame(
+            body,
+            bg=self._CARD,
+            highlightbackground="#c7d2fe",
+            highlightthickness=1,
+        )
+        card.pack(fill="both", expand=True)
 
-        ttk.Label(frame, text="Password:").pack(anchor="w")
-        self.pass_entry = ttk.Entry(frame, width=40, show="*")
-        self.pass_entry.pack(pady=(0, 20))
+        inner = tk.Frame(card, bg=self._CARD, padx=22, pady=20)
+        inner.pack(fill="both", expand=True)
 
-        self.login_btn = ttk.Button(frame, text="LOGIN", command=self.handle_login)
+        def _field_label(text: str) -> None:
+            tk.Label(
+                inner,
+                text=text,
+                font=("Helvetica", 10, "bold"),
+                fg="#334155",
+                bg=self._CARD,
+                anchor="w",
+            ).pack(fill="x", pady=(0, 4))
+
+        def _entry(**kwargs) -> tk.Entry:
+            e = tk.Entry(
+                inner,
+                font=("Helvetica", 11),
+                relief="flat",
+                bg=self._ENTRY_BG,
+                fg=self._INK,
+                insertbackground=self._INK,
+                highlightthickness=2,
+                highlightbackground=self._ENTRY_BORDER,
+                highlightcolor=self._ACCENT_FOCUS,
+                bd=0,
+                **kwargs,
+            )
+            return e
+
+        _field_label("Backend API URL")
+        self.api_entry = _entry(width=38)
+        self.api_entry.insert(0, DEFAULT_API_BASE)
+        self.api_entry.pack(fill="x", ipady=6, pady=(0, 12))
+
+        _field_label("Email")
+        self.email_entry = _entry(width=38)
+        self.email_entry.pack(fill="x", ipady=6, pady=(0, 12))
+
+        _field_label("Password")
+        self.pass_entry = _entry(width=38, show="•")
+        self.pass_entry.pack(fill="x", ipady=6, pady=(0, 10))
+
+        tk.Label(
+            inner,
+            text="Optional: setup key from the website (base32) only if you want automatic codes.\n"
+                 "Leave empty — you do not need a key; you will get a 6-digit code prompt like the website.",
+            font=("Helvetica", 9),
+            fg=self._MUTED,
+            bg=self._CARD,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+        self.totp_entry = _entry(width=38, show="•")
+        self.totp_entry.pack(fill="x", ipady=6, pady=(0, 18))
+
+        self.login_btn = tk.Button(
+            inner,
+            text="Sign in",
+            font=("Helvetica", 12, "bold"),
+            fg="#ffffff",
+            bg="#10b981",
+            activebackground="#059669",
+            activeforeground="#ffffff",
+            relief="flat",
+            cursor="hand2",
+            pady=12,
+            command=self.handle_login,
+        )
         self.login_btn.pack(fill="x")
 
     def handle_login(self):
@@ -137,30 +528,51 @@ class LoginDialog:
         password = self.pass_entry.get().strip()
 
         if not (api_url and email and password):
-            messagebox.showerror("Error", "All fields are required")
+            show_workpulse_alert(self.root, "Missing information", "API URL, email, and password are required.", "warning")
             return
 
-        self.login_btn.config(state="disabled", text="Authenticating...")
+        self.login_btn.config(state=tk.DISABLED, text="Signing in…", bg="#6ee7b7")
         self.root.update()
 
         temp_agent = DesktopAgent(api_url=api_url, email=email, password=password)
-        if temp_agent.login():
-            att_id, _ = temp_agent.fetch_current_attendance_id()
+        totp_raw = self.totp_entry.get().strip()
+        if totp_raw:
+            temp_agent.totp_secret = totp_raw
+        else:
+            # Empty field = use phone-style 6-digit code only. Ignore invalid/old config.json secrets.
+            loaded = getattr(temp_agent, "totp_secret", None)
+            temp_agent.totp_secret = loaded if _totp_secret_usable(loaded) else None
+        if temp_agent.login(interactive_parent=self.root):
+            att_id, status_ok = temp_agent.fetch_current_attendance_id()
             if att_id:
                 temp_agent.attendance_id = att_id
                 temp_agent.save_config()
                 temp_agent.setup_autostart()
                 self.on_login_success(temp_agent)
                 self.root.withdraw()
-            else:
-                messagebox.showerror(
-                    "Not Clocked In",
-                    "Logged in, but no active Clock-In found.\nPlease clock in via the web app first."
+            elif not status_ok:
+                show_workpulse_alert(
+                    self.root,
+                    "Connection error",
+                    "Signed in, but could not reach the server to verify clock-in.\nCheck your network and try again.",
+                    "error",
                 )
-                self.login_btn.config(state="normal", text="LOGIN")
+                self.login_btn.config(state=tk.NORMAL, text="Sign in", bg="#10b981")
+            else:
+                show_workpulse_alert(
+                    self.root,
+                    "Not clocked in",
+                    "You're signed in, but there is no active clock-in session.\nPlease clock in from the web app first.",
+                    "warning",
+                )
+                self.login_btn.config(state=tk.NORMAL, text="Sign in", bg="#10b981")
         else:
-            messagebox.showerror("Login Failed", "Invalid URL, email, or password.")
-            self.login_btn.config(state="normal", text="LOGIN")
+            hint = getattr(temp_agent, "_last_auth_error", None) or (
+                "Invalid URL, email, or password.\n\n"
+                "If you use 2FA, enter the 6-digit code when prompted after Sign in."
+            )
+            show_workpulse_alert(self.root, "Sign-in failed", hint, "error")
+            self.login_btn.config(state=tk.NORMAL, text="Sign in", bg="#10b981")
 
     def run(self):
         self.root.mainloop()
@@ -169,6 +581,8 @@ class LoginDialog:
 # ─── Idle Alert Dialog ────────────────────────────────────────────────────────
 class IdleAlertDialog(tk.Toplevel):
     TIMEOUT = 60
+    _BG = "#ecfeff"
+    _HEADER = "#0e7490"
 
     def __init__(self, parent, on_response):
         super().__init__(parent)
@@ -176,36 +590,86 @@ class IdleAlertDialog(tk.Toplevel):
         self._responded = False
         self.seconds_left = self.TIMEOUT
 
-        self.title("WorkPulse - Inactivity Check")
-        self.geometry("400x500")
+        self.title("WorkPulse — Still there?")
+        self.geometry("420x508")
         self.resizable(False, False)
         self.attributes("-topmost", True)
-        self.configure(bg="white")
+        self.configure(bg=self._BG)
         self.transient(parent)
         self.protocol("WM_DELETE_WINDOW", lambda: self.respond(False))
 
-        tk.Label(self, text="Hi. It seems kind of quiet.\nAre you still working?",
-                 font=("Helvetica", 16, "bold"), bg="white", justify="center").pack(pady=(40, 10))
-        tk.Label(self, text="Clicking or typing anywhere means you're working",
-                 font=("Helvetica", 10), fg="#6b7280", bg="white").pack(pady=(0, 30))
+        top = tk.Frame(self, bg=self._HEADER, height=56)
+        top.pack(fill="x")
+        top.pack_propagate(False)
+        tk.Label(
+            top,
+            text="Inactivity check",
+            font=("Helvetica", 13, "bold"),
+            fg="#ffffff",
+            bg=self._HEADER,
+        ).pack(anchor="w", padx=20, pady=16)
 
-        self.canvas = tk.Canvas(self, width=200, height=200, bg="white", highlightthickness=0)
+        stripe = tk.Frame(self, height=4, bg=self._BG)
+        stripe.pack(fill="x")
+        for c in ("#22d3ee", "#818cf8", "#34d399"):
+            tk.Frame(stripe, bg=c, height=4).pack(side="left", fill="both", expand=True)
+
+        tk.Label(
+            self,
+            text="Hi — it’s been quiet.\nAre you still working?",
+            font=("Helvetica", 16, "bold"),
+            bg=self._BG,
+            fg="#155e75",
+            justify="center",
+        ).pack(pady=(28, 8))
+        tk.Label(
+            self,
+            text="Any click or keypress counts as activity.",
+            font=("Helvetica", 10),
+            fg="#0f766e",
+            bg=self._BG,
+        ).pack(pady=(0, 22))
+
+        self.canvas = tk.Canvas(self, width=200, height=200, bg=self._BG, highlightthickness=0)
         self.canvas.pack()
-        self.canvas.create_oval(20, 20, 180, 180, outline="#f3f4f6", width=8)
-        self.circle = self.canvas.create_arc(20, 20, 180, 180, start=90, extent=359,
-                                             outline="#10b981", width=8, style="arc")
-        self.timer_label = self.canvas.create_text(100, 100, text=str(self.TIMEOUT),
-                                                   font=("Helvetica", 40, "bold"), fill="#10b981")
-        btn_frame = tk.Frame(self, bg="white")
-        btn_frame.pack(pady=40)
+        self.canvas.create_oval(20, 20, 180, 180, outline="#cffafe", width=8)
+        self.circle = self.canvas.create_arc(
+            20, 20, 180, 180, start=90, extent=359, outline="#a855f7", width=8, style="arc"
+        )
+        self.timer_label = self.canvas.create_text(
+            100, 100, text=str(self.TIMEOUT), font=("Helvetica", 40, "bold"), fill="#7c3aed"
+        )
+        btn_frame = tk.Frame(self, bg=self._BG)
+        btn_frame.pack(pady=36)
 
-        tk.Button(btn_frame, text="NOT WORKING", font=("Helvetica", 10, "bold"),
-                  fg="#9ca3af", bg="white", relief="flat", cursor="hand2",
-                  padx=20, pady=10, command=lambda: self.respond(False)).pack(side="left", padx=10)
-        tk.Button(btn_frame, text="WORKING", font=("Helvetica", 10, "bold"),
-                  fg="white", bg="#10b981", activebackground="#059669",
-                  relief="flat", cursor="hand2",
-                  padx=30, pady=10, command=lambda: self.respond(True)).pack(side="left", padx=10)
+        tk.Button(
+            btn_frame,
+            text="Not working",
+            font=("Helvetica", 10, "bold"),
+            fg="#64748b",
+            bg="#f1f5f9",
+            activebackground="#e2e8f0",
+            activeforeground="#475569",
+            relief="flat",
+            cursor="hand2",
+            padx=18,
+            pady=11,
+            command=lambda: self.respond(False),
+        ).pack(side="left", padx=8)
+        tk.Button(
+            btn_frame,
+            text="I’m working",
+            font=("Helvetica", 10, "bold"),
+            fg="white",
+            bg="#10b981",
+            activebackground="#059669",
+            activeforeground="white",
+            relief="flat",
+            cursor="hand2",
+            padx=26,
+            pady=11,
+            command=lambda: self.respond(True),
+        ).pack(side="left", padx=8)
 
         self._tick()
         # Ensure dialog appears on top (works when main window is withdrawn for tray)
@@ -234,6 +698,227 @@ class IdleAlertDialog(tk.Toplevel):
             pass
 
 
+def _format_hhmmss(total_seconds: float) -> str:
+    if total_seconds < 0:
+        total_seconds = 0
+    s = int(total_seconds)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+class WorkPulseStatusWindow:
+    """Small dashboard: session timer, status, logout."""
+    instance: Optional["WorkPulseStatusWindow"] = None
+
+    _WIN_BG = "#0b1020"
+    _CARD_BG = "#151c32"
+    _CARD_BORDER = "#312e81"
+
+    def __init__(self, root: tk.Tk):
+        WorkPulseStatusWindow.instance = self
+        self.root = root
+        self.win = tk.Toplevel(root)
+        self.win.title("WorkPulse — Tracking")
+        self.win.geometry("360x300")
+        self.win.resizable(False, False)
+        self.win.configure(bg=self._WIN_BG)
+        try:
+            self.win.transient(root)
+        except Exception:
+            pass
+
+        stripe = tk.Frame(self.win, height=5, bg=self._WIN_BG)
+        stripe.pack(fill="x")
+        for c in ("#34d399", "#22d3ee", "#a78bfa", "#fb923c"):
+            tk.Frame(stripe, bg=c, height=5).pack(side="left", fill="both", expand=True)
+
+        head = tk.Frame(self.win, bg=self._WIN_BG)
+        head.pack(fill="x", padx=18, pady=(14, 6))
+        tk.Label(
+            head,
+            text="WorkPulse",
+            font=("Helvetica", 17, "bold"),
+            fg="#f0abfc",
+            bg=self._WIN_BG,
+        ).pack(side="left")
+        tk.Label(
+            head,
+            text="  ●",
+            font=("Helvetica", 12),
+            fg="#34d399",
+            bg=self._WIN_BG,
+        ).pack(side="left")
+
+        self.status_var = tk.StringVar(value="Starting…")
+        self.status_lbl = tk.Label(
+            self.win,
+            textvariable=self.status_var,
+            font=("Helvetica", 11),
+            fg="#e2e8f0",
+            bg=self._WIN_BG,
+        )
+        self.status_lbl.pack(pady=(0, 12))
+
+        card_frame = tk.Frame(
+            self.win,
+            bg=self._CARD_BORDER,
+            highlightthickness=0,
+        )
+        card_frame.pack(fill="x", padx=16, pady=(0, 10))
+
+        inner = tk.Frame(card_frame, bg=self._CARD_BG)
+        inner.pack(fill="x", padx=2, pady=2)
+
+        pad = tk.Frame(inner, bg=self._CARD_BG)
+        pad.pack(fill="x", padx=14, pady=12)
+
+        tk.Label(
+            pad, text="Tracking session", font=("Helvetica", 9), fg="#94a3b8", bg=self._CARD_BG
+        ).pack(anchor="w")
+        self.session_var = tk.StringVar(value="00:00:00")
+        tk.Label(
+            pad,
+            textvariable=self.session_var,
+            font=("Consolas", 23, "bold"),
+            fg="#2dd4bf",
+            bg=self._CARD_BG,
+        ).pack(anchor="w", pady=(2, 10))
+
+        tk.Label(
+            pad, text="Agent uptime", font=("Helvetica", 9), fg="#94a3b8", bg=self._CARD_BG
+        ).pack(anchor="w")
+        self.uptime_var = tk.StringVar(value="00:00:00")
+        tk.Label(
+            pad,
+            textvariable=self.uptime_var,
+            font=("Consolas", 14, "bold"),
+            fg="#7dd3fc",
+            bg=self._CARD_BG,
+        ).pack(anchor="w", pady=(2, 0))
+
+        self.email_var = tk.StringVar(value="")
+        tk.Label(
+            self.win,
+            textvariable=self.email_var,
+            font=("Helvetica", 9),
+            fg="#a5b4fc",
+            bg=self._WIN_BG,
+        ).pack(pady=(0, 10))
+
+        btn_row = tk.Frame(self.win, bg=self._WIN_BG)
+        btn_row.pack(fill="x", padx=16, pady=(0, 14))
+
+        def do_logout():
+            ag = _current_agent[0]
+            if ag:
+                ag.logout()
+
+        def do_quit():
+            ag = _current_agent[0]
+            if ag:
+                ag.stop()
+            try:
+                root.quit()
+            except Exception:
+                pass
+
+        tk.Button(
+            btn_row,
+            text="Log out",
+            font=("Helvetica", 10, "bold"),
+            fg="white",
+            bg="#6366f1",
+            activebackground="#4f46e5",
+            activeforeground="white",
+            relief="flat",
+            padx=16,
+            pady=8,
+            cursor="hand2",
+            command=do_logout,
+        ).pack(side="left", expand=True, fill="x", padx=(0, 6))
+
+        tk.Button(
+            btn_row,
+            text="Quit app",
+            font=("Helvetica", 10, "bold"),
+            fg="#e2e8f0",
+            bg="#334155",
+            activebackground="#475569",
+            activeforeground="#f1f5f9",
+            relief="flat",
+            padx=16,
+            pady=8,
+            cursor="hand2",
+            command=do_quit,
+        ).pack(side="left", expand=True, fill="x", padx=(6, 0))
+
+        self._tick()
+
+    def _tick(self):
+        try:
+            if not self.win.winfo_exists():
+                return
+        except Exception:
+            return
+
+        ag = _current_agent[0]
+        now = time.time()
+
+        if ag and getattr(ag, "email", None):
+            self.email_var.set(ag.email)
+
+        status_fg = "#94a3b8"
+        if ag and ag.is_running:
+            loop_start = getattr(ag, "_agent_loop_started_at", None)
+            if loop_start:
+                self.uptime_var.set(_format_hhmmss(now - loop_start))
+            else:
+                self.uptime_var.set("00:00:00")
+
+            if ag.attendance_id and getattr(ag, "_listeners_started", False):
+                ts = getattr(ag, "tracking_session_start", None)
+                if ts:
+                    self.session_var.set(_format_hhmmss(now - ts))
+                else:
+                    self.session_var.set("00:00:00")
+                if getattr(ag, "user_is_idle", False):
+                    self.status_var.set("● Idle (confirm if prompted)")
+                    status_fg = "#fbbf24"
+                else:
+                    self.status_var.set("● Tracking — clocked in")
+                    status_fg = "#34d399"
+            elif ag.attendance_id:
+                self.session_var.set("00:00:00")
+                self.status_var.set("○ Connecting…")
+                status_fg = "#38bdf8"
+            else:
+                self.session_var.set("— — —")
+                self.status_var.set("○ Paused — clock in via web app")
+                status_fg = "#cbd5e1"
+        else:
+            self.uptime_var.set("00:00:00")
+            self.session_var.set("— — —")
+            self.status_var.set("Stopped")
+            status_fg = "#fb7185"
+
+        try:
+            self.status_lbl.config(fg=status_fg)
+        except Exception:
+            pass
+
+        self.win.after(1000, self._tick)
+
+    def lift_to_front(self):
+        try:
+            self.win.deiconify()
+            self.win.lift()
+            self.win.attributes("-topmost", True)
+            self.win.after(400, lambda: self.win.attributes("-topmost", False))
+        except Exception:
+            pass
+
+
 # ─── Desktop Agent ────────────────────────────────────────────────────────────
 class DesktopAgent:
     def __init__(self, api_url: Optional[str] = None, token: Optional[str] = None,
@@ -246,11 +931,14 @@ class DesktopAgent:
         self.base_dir = base_dir
         self.config_path = os.path.join(base_dir, "config.json")
 
-        self.api_url: Optional[str] = api_url or "https://api.projectsoftware.com/api/v1"
         self.token: Optional[str] = None
         self.attendance_id: Optional[int] = None
         self.email: Optional[str] = None
         self.password: Optional[str] = None
+        self.totp_secret: Optional[str] = None
+        self._last_auth_error: Optional[str] = None
+        self.tracking_session_start: Optional[float] = None
+        self._agent_loop_started_at: Optional[float] = None
 
         self.load_config(api_url, token, attendance_id, email, password)
         if self.api_url:
@@ -303,7 +991,7 @@ class DesktopAgent:
 
     # ── Config ────────────────────────────────────────────────────────────────
     def load_config(self, api_url, token, attendance_id, email, password):
-        self.api_url      = api_url
+        self.api_url      = (api_url if api_url else DEFAULT_API_BASE)
         self.token        = token
         self.attendance_id = attendance_id
         self.email        = email
@@ -318,6 +1006,7 @@ class DesktopAgent:
                 if not self.attendance_id: self.attendance_id = c.get("attendance_id")
                 if not self.email:        self.email         = c.get("email")
                 if not self.password:     self.password      = c.get("password")
+                if not self.totp_secret:  self.totp_secret   = c.get("totp_secret")
             except Exception as e:
                 logging.error("Error loading config: %s", e)
 
@@ -330,6 +1019,7 @@ class DesktopAgent:
                     "attendance_id": self.attendance_id,
                     "email":         self.email,
                     "password":      self.password,
+                    "totp_secret":   self.totp_secret,
                 }, f, indent=4)
         except Exception as e:
             logging.error("Error saving config: %s", e)
@@ -413,26 +1103,102 @@ class DesktopAgent:
             return False
 
     # ── Auth ──────────────────────────────────────────────────────────────────
-    def login(self) -> bool:
+    def login(self, interactive_parent: Optional[tk.Misc] = None) -> bool:
         if not (self.api_url and self.email and self.password):
             return False
+        self._last_auth_error = None
         try:
             resp = self._make_session().post(
                 f"{self.api_url}/auth/token",
                 data={"username": self.email, "password": self.password},
                 timeout=15,
             )
-            if resp.status_code == 200:
-                self.token = resp.json().get("access_token")
+            if resp.status_code != 200:
+                if resp.status_code in (401, 403):
+                    logging.warning("Auth failed – password changed or token revoked.")
+                    self.ui_queue.put("REAUTH_REQUIRED")
+                logging.warning("Login returned HTTP %s", resp.status_code)
+                return False
+
+            data = resp.json()
+            if data.get("access_token"):
+                self.token = data["access_token"]
                 self.save_config()
                 return True
-            if resp.status_code in (401, 403):
-                logging.warning("Auth failed – password changed or token revoked.")
-                self.ui_queue.put("REAUTH_REQUIRED")
-            logging.warning("Login returned HTTP %s", resp.status_code)
+
+            if data.get("setup_required"):
+                self._last_auth_error = (
+                    "Complete two-factor (2FA) setup in the web browser first, then use this app."
+                )
+                logging.error(self._last_auth_error)
+                return False
+
+            if data.get("mfa_required"):
+                mfa_token = data.get("mfa_token")
+                if not mfa_token:
+                    self._last_auth_error = "Server did not return an MFA token. Try again."
+                    return False
+
+                code: Optional[str] = None
+                if self.totp_secret:
+                    try:
+                        code = pyotp.TOTP(self.totp_secret.strip().replace(" ", "")).now()
+                    except Exception as ex:
+                        logging.warning(
+                            "Stored TOTP secret is not valid base32 — clearing it; use 6-digit code if prompted. %s",
+                            ex,
+                        )
+                        self.totp_secret = None
+                if code is None and interactive_parent is not None:
+                    try:
+                        interactive_parent.update_idletasks()
+                        interactive_parent.update()
+                    except Exception:
+                        pass
+                    code = ask_workpulse_totp(interactive_parent)
+
+                if not code:
+                    self._last_auth_error = (
+                        "2FA is required.\n\n"
+                        "Enter the 6-digit code when prompted after login, "
+                        "or add an optional setup key in the box below to generate codes automatically, "
+                        "or set totp_secret in config.json for background re-login."
+                    )
+                    logging.error("MFA required but no code and no totp_secret.")
+                    return False
+
+                v = self._make_session().post(
+                    f"{self.api_url}/auth/2fa/verify",
+                    json={"mfa_token": mfa_token, "code": code},
+                    timeout=15,
+                )
+                if v.status_code == 200:
+                    tok = v.json().get("access_token")
+                    if not tok:
+                        self._last_auth_error = "Server did not return an access token after 2FA."
+                        logging.error(self._last_auth_error)
+                        return False
+                    self.token = tok
+                    self.save_config()
+                    return True
+                if v.status_code == 401:
+                    self._last_auth_error = (
+                        "Invalid or expired 2FA code, or login step timed out.\n"
+                        "Try again with a fresh code (changes every 30 seconds)."
+                    )
+                else:
+                    self._last_auth_error = (
+                        f"2FA verification failed (HTTP {v.status_code}). Check network or try logging in on the web."
+                    )
+                logging.warning("MFA verify returned HTTP %s", v.status_code)
+                return False
+
+            self._last_auth_error = "Unexpected response from login. Contact support."
+            logging.warning("Unexpected login JSON: keys=%s", list(data.keys()))
             return False
         except Exception as e:
             logging.error("Login error: %s", e)
+            self._last_auth_error = f"Login error: {e}"
             return False
 
     def fetch_current_attendance_id(self) -> tuple[Optional[int], bool]:
@@ -468,7 +1234,13 @@ class DesktopAgent:
 
     # ── Idle detection ─────────────────────────────────────────────────────────
     def _schedule_next_screenshot(self) -> float:
-        return time.time() + random.randint(SCREENSHOT_MIN, SCREENSHOT_MAX)
+        lo, hi = min(SCREENSHOT_MIN, SCREENSHOT_MAX), max(SCREENSHOT_MIN, SCREENSHOT_MAX)
+        return time.time() + random.randint(lo, hi)
+
+    def _defer_screenshot_after_idle(self) -> None:
+        """If the next shot was due while we were idle, wait a fresh random interval (no burst)."""
+        if time.time() >= self.next_screenshot_time:
+            self.next_screenshot_time = self._schedule_next_screenshot()
 
     def _get_system_idle_seconds(self) -> Optional[float]:
         try:
@@ -584,6 +1356,7 @@ class DesktopAgent:
             self.mouse_listener.start()
             self.key_listener.start()
             self._listeners_started = True
+            self.tracking_session_start = time.time()
             with self._counter_lock:
                 self.keystrokes = 0
                 self.clicks = 0
@@ -606,6 +1379,7 @@ class DesktopAgent:
         self.mouse_listener = None
         self.key_listener   = None
         self._listeners_started = False
+        self.tracking_session_start = None
         with self._counter_lock:
             self.keystrokes = 0
             self.clicks = 0
@@ -1177,6 +1951,7 @@ class DesktopAgent:
             return
 
         self.is_running = True
+        self._agent_loop_started_at = time.time()
         logging.info("Agent loop started.")
 
         att_id, ok = self.fetch_current_attendance_id()
@@ -1189,6 +1964,8 @@ class DesktopAgent:
             if HAS_STORAGE:
                 self._drain_queue()
             self.send_pulse(event="agent_start")
+            if self.tracking_session_start is None:
+                self.tracking_session_start = time.time()
         else:
             logging.info("Not clocked in – waiting for clock-in.")
 
@@ -1196,6 +1973,7 @@ class DesktopAgent:
         _ss_result: dict = {"key": None, "ready": False}
         _ss_lock = threading.Lock()
         _ss_thread: Optional[threading.Thread] = None
+        _ss_invalidate: list = [0]  # bumped on clock-out so late uploads are not attached to pulses
 
         while self.is_running:
             try:
@@ -1215,6 +1993,10 @@ class DesktopAgent:
                         self.attendance_id = None
                         self.save_config()
                         self.ui_queue.put(("TRACKING_PAUSED", "Clocked out."))
+                        _ss_invalidate[0] += 1
+                        with _ss_lock:
+                            _ss_result["key"] = None
+                            _ss_result["ready"] = False
                         time.sleep(1)
                         continue
 
@@ -1227,6 +2009,8 @@ class DesktopAgent:
                         if HAS_STORAGE:
                             self._drain_queue()
                         self.send_pulse(event="agent_start")
+                        if self.tracking_session_start is None:
+                            self.tracking_session_start = time.time()
                         self.ui_queue.put(("TRACKING_RESUMED", f"Session #{current_att_id}"))
                         time.sleep(1)
                         continue
@@ -1265,6 +2049,7 @@ class DesktopAgent:
                     if self.user_is_idle and not self.is_idle_alert_showing:
                         self.user_is_idle = False
                         logging.info("User active again")
+                        self._defer_screenshot_after_idle()
 
                 # ── Offline queue drain ───────────────────────────────────────────
                 if HAS_STORAGE and now - self.last_drain_time >= DRAIN_INTERVAL:
@@ -1276,18 +2061,23 @@ class DesktopAgent:
                 # ── Screenshot (in background thread) ─────────────────────────────
                 if now >= self.next_screenshot_time and not self.user_is_idle:
                     if _ss_thread is None or not _ss_thread.is_alive():
+                        submit_gen = _ss_invalidate[0]
                         with _ss_lock:
                             _ss_result["key"] = None
                             _ss_result["ready"] = False
 
-                        def _run_ss(res, lk):
+                        def _run_ss(res, lk, gen_snapshot: int):
                             key = self._take_and_upload_screenshot()
                             with lk:
+                                if _ss_invalidate[0] != gen_snapshot:
+                                    return
                                 res["key"] = key
                                 res["ready"] = True
 
                         _ss_thread = threading.Thread(
-                            target=_run_ss, args=(_ss_result, _ss_lock), daemon=True
+                            target=_run_ss,
+                            args=(_ss_result, _ss_lock, submit_gen),
+                            daemon=True,
                         )
                         _ss_thread.start()
                         self.next_screenshot_time = self._schedule_next_screenshot()
@@ -1322,6 +2112,7 @@ class DesktopAgent:
                 self.user_is_idle = False
                 self.last_activity_time = time.time()
                 self.idle_threshold = random.randint(IDLE_MIN, IDLE_MAX)
+                self._defer_screenshot_after_idle()
                 logging.info("User confirmed working. Next threshold %.1fm", self.idle_threshold / 60)
             else:
                 self.user_is_idle = True
@@ -1374,8 +2165,13 @@ class DesktopAgent:
             pass
         self.is_running = False
         try:
-            if self.icon:
+            tref = _tray_icon_ref[0]
+            if tref:
+                tref.stop()
+                _tray_icon_ref[0] = None
+            elif self.icon:
                 self.icon.stop()
+                self.icon = None
         except Exception:
             pass
         logging.info("Agent stopped.")
@@ -1390,145 +2186,352 @@ def start_agent_thread(agent: DesktopAgent, root: tk.Tk):
     agent.root = root
 
     def on_window_close():
-        agent.stop()
+        ag = _current_agent[0]
+        if ag:
+            ag.stop()
         root.destroy()
+
     root.protocol("WM_DELETE_WINDOW", on_window_close)
 
     threading.Thread(target=agent.run, daemon=True).start()
 
-    # IPC – single-instance wakeup
-    def _ipc():
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            srv.bind(("127.0.0.1", 54321))
-            srv.listen(1)
-            while agent.is_running:
-                srv.settimeout(1.0)
-                try:
-                    conn, _ = srv.accept()
-                    data = conn.recv(1024).decode("utf-8", "ignore").strip()
-                    if data == "OPEN_GUI":
-                        agent.open_gui()
-                    elif data == "STOP":
-                        agent.stop()
-                        root.after(0, root.quit)
-                    conn.close()
-                except socket.timeout:
-                    pass
-        except Exception as e:
-            logging.error("IPC error: %s", e)
-        finally:
-            srv.close()
+    if _agent_shell_bootstrapped[0]:
+        return
 
-    threading.Thread(target=_ipc, daemon=True).start()
+    _agent_shell_bootstrapped[0] = True
 
-    # UI queue pump (runs in main Tk thread)
+    def _lift_status_window():
+        sw = WorkPulseStatusWindow.instance
+        if sw:
+            root.after(0, sw.lift_to_front)
+
+    # UI queue pump (runs on main Tk thread; always uses current _current_agent)
     def _pump():
-        try:
-            while True:
-                task = agent.ui_queue.get_nowait()
-                if isinstance(task, tuple):
-                    logging.info("UI: %s", task[1] if len(task) > 1 else task[0])
-                elif task == "SHOW_IDLE_ALERT":
-                    agent._show_idle_alert()
-                elif task == "REAUTH_REQUIRED":
-                    try:
-                        root.deiconify()
-                        root.lift()
-                    except Exception:
-                        pass
-                    def _reauth_ok(new_agent):
-                        agent.token        = new_agent.token
-                        agent.password     = new_agent.password
-                        agent.attendance_id = new_agent.attendance_id
-                        agent.save_config()
-                        logging.info("Re-authentication successful.")
-                    dlg = LoginDialog(_reauth_ok, root)
-                    dlg.email_entry.delete(0, "end")
-                    dlg.email_entry.insert(0, agent.email or "")
-                    dlg.root.deiconify()
-                elif task == "OPEN_GUI":
-                    status = "Tracking active" if agent.attendance_id else "Paused – clock in via web app"
-                    if messagebox.askyesno(
-                        "WorkPulse",
-                        f"WorkPulse is running.\n\n{agent.email or ''}\nStatus: {status}\n\nLogout?",
-                        parent=root,
-                    ):
-                        agent.logout()
-                elif task == "LOGOUT":
-                    try:
-                        if agent.icon:
-                            agent.icon.stop()
-                    except Exception:
-                        pass
-                    def _relogin_ok(new_agent):
-                        start_agent_thread(new_agent, root)
-                    LoginDialog(_relogin_ok, root).root.deiconify()
-        except queue.Empty:
-            pass
+        ag = _current_agent[0]
+        if ag is not None:
+            try:
+                while True:
+                    task = ag.ui_queue.get_nowait()
+                    if isinstance(task, tuple):
+                        logging.info("UI: %s", task[1] if len(task) > 1 else task[0])
+                    elif task == "SHOW_IDLE_ALERT":
+                        ag._show_idle_alert()
+                    elif task == "REAUTH_REQUIRED":
+                        try:
+                            root.deiconify()
+                            root.lift()
+                        except Exception:
+                            pass
+
+                        def _reauth_ok(new_agent):
+                            cur = _current_agent[0]
+                            if cur:
+                                cur.token = new_agent.token
+                                cur.password = new_agent.password
+                                cur.totp_secret = new_agent.totp_secret
+                                cur.attendance_id = new_agent.attendance_id
+                                cur.save_config()
+                                logging.info("Re-authentication successful.")
+
+                        dlg = LoginDialog(_reauth_ok, root)
+                        cur = _current_agent[0]
+                        dlg.email_entry.delete(0, "end")
+                        dlg.email_entry.insert(0, (cur.email if cur else "") or "")
+                        dlg.totp_entry.delete(0, "end")
+                        if cur and cur.totp_secret and _totp_secret_usable(cur.totp_secret):
+                            dlg.totp_entry.insert(0, cur.totp_secret)
+                        dlg.root.deiconify()
+                    elif task == "OPEN_GUI":
+                        _lift_status_window()
+                    elif task == "LOGOUT":
+                        def _relogin_ok(new_agent):
+                            start_agent_thread(new_agent, root)
+
+                        LoginDialog(_relogin_ok, root).root.deiconify()
+            except queue.Empty:
+                pass
         root.after(100, _pump)
 
     _pump()
 
-    # System tray
+    WorkPulseStatusWindow(root)
+
+    # System tray (menu always targets _current_agent[0])
     if HAS_TRAY:
         def _tray():
             try:
-                img  = Image.new("RGB", (64, 64), color=(100, 100, 255))
+                img = Image.new("RGB", (64, 64), color=(16, 185, 129))
+
+                def _logout_tray(icon, item):
+                    a = _current_agent[0]
+                    if a:
+                        a.logout()
+
+                def _show_tray(icon, item):
+                    _lift_status_window()
+
+                def _quit_tray(icon, item):
+                    a = _current_agent[0]
+                    if a:
+                        a.stop()
+                    root.after(0, root.quit)
+
                 menu = pystray.Menu(
-                    pystray.MenuItem("Logout & Switch User", lambda i, m: agent.logout()),
+                    pystray.MenuItem("Show window", _show_tray),
                     pystray.Menu.SEPARATOR,
-                    pystray.MenuItem("Stop & Exit", lambda i, m: (agent.stop(), root.after(0, root.quit))),
+                    pystray.MenuItem("Log out & switch user", _logout_tray),
+                    pystray.Menu.SEPARATOR,
+                    pystray.MenuItem("Stop & exit", _quit_tray),
                 )
-                agent.icon = pystray.Icon("workpulse", img,
-                                          "WorkPulse (tracks when clocked in)", menu)
-                agent.icon.run()
+                ico = pystray.Icon("workpulse", img, "WorkPulse — time tracking", menu)
+                _tray_icon_ref[0] = ico
+                cur = _current_agent[0]
+                if cur:
+                    cur.icon = ico
+                ico.run()
             except Exception as e:
                 logging.error("Tray error: %s", e)
+
         threading.Thread(target=_tray, daemon=True).start()
     else:
-        logging.info("System Tray not available – headless mode.")
+        logging.info("System Tray not available — use the status window for controls.")
 
 
-def safe_single_instance_check() -> bool:
+WORKPULSE_IPC_HOST = "127.0.0.1"
+WORKPULSE_IPC_PORT_DEFAULT = 54321
+
+
+def _workpulse_ipc_port_start() -> int:
+    raw = os.environ.get("WORKPULSE_IPC_PORT", "")
+    if raw.strip():
+        try:
+            return max(1024, min(65535, int(raw.strip(), 10)))
+        except ValueError:
+            pass
+    return WORKPULSE_IPC_PORT_DEFAULT
+
+
+def _workpulse_instance_state_path() -> str:
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(
+            os.path.expanduser("~"), "AppData", "Local"
+        )
+        d = os.path.join(base, "WorkPulse")
+    else:
+        rd = os.environ.get("XDG_RUNTIME_DIR")
+        if rd:
+            d = os.path.join(rd, "workpulse")
+        else:
+            d = os.path.join(tempfile.gettempdir(), f"workpulse-{os.getuid()}")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return os.path.join(d, "instance.state")
+
+
+def _read_instance_state(path: str) -> Optional[tuple[int, int, str]]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        if len(lines) < 3:
+            return None
+        return int(lines[0]), int(lines[1]), lines[2]
+    except (OSError, ValueError):
+        return None
+
+
+def _ipc_format_line(cmd: str, token: str) -> bytes:
+    return f"WORKPULSE_IPC v1 {token} {cmd}\n".encode("utf-8")
+
+
+def _ipc_parse_command(data: bytes, token: str) -> Optional[str]:
+    try:
+        line = data.decode("utf-8", "ignore").split("\n", 1)[0].strip()
+    except Exception:
+        return None
+    parts = line.split()
+    if len(parts) != 4 or parts[0] != "WORKPULSE_IPC" or parts[1] != "v1" or parts[2] != token:
+        return None
+    if parts[3] in ("OPEN_GUI", "STOP"):
+        return parts[3]
+    return None
+
+
+def _ipc_send_with_ack(host: str, port: int, token: str, cmd: str) -> bool:
+    s = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.5)
-        s.connect(("127.0.0.1", 54321))
-        s.sendall(b"OPEN_GUI")
-        s.close()
+        s.settimeout(3.0)
+        s.connect((host, port))
+        s.sendall(_ipc_format_line(cmd, token))
+        resp = s.recv(32)
+        return bool(resp.startswith(b"OK"))
+    except (OSError, socket.timeout):
         return False
-    except (ConnectionRefusedError, socket.timeout):
-        return True
     finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _try_acquire_instance_lock(path: str) -> Optional[int]:
+    """
+    Non-blocking exclusive lock on the instance state file.
+    Returns an fd to keep open for the process lifetime, or None if another
+    instance holds the lock.
+    """
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        if sys.platform == "win32":
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        elif _HAS_FCNTL:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            os.close(fd)
+            return None
+    except (BlockingIOError, OSError):
+        os.close(fd)
+        return None
+    return fd
+
+
+def start_workpulse_ipc_server(root: tk.Tk) -> str:
+    """
+    Single instance: file lock (Windows/Unix) + TCP with token + OK ack.
+    Avoids false handoffs when an unrelated service uses the same port range.
+    Returns "run" to start the GUI, "exit_ok" if this process should exit 0
+    (focused another instance), "exit_err" if the user should retry (--stop, etc.).
+    """
+    state_path = _workpulse_instance_state_path()
+    lock_fd = _try_acquire_instance_lock(state_path)
+
+    if lock_fd is None:
+        for _ in range(55):
+            st = _read_instance_state(state_path)
+            if st:
+                _pid, port, tok = st
+                if _ipc_send_with_ack(WORKPULSE_IPC_HOST, port, tok, "OPEN_GUI"):
+                    logging.info("Focused existing WorkPulse window.")
+                    return "exit_ok"
+            time.sleep(0.04)
+        lock_fd = _try_acquire_instance_lock(state_path)
+        if lock_fd is None:
+            logging.error(
+                "WorkPulse is already running but did not respond. "
+                "Try closing it from the tray or: WorkPulseAgent --stop"
+            )
+            return "exit_err"
+
+    port_start = _workpulse_ipc_port_start()
+    token = secrets.token_hex(16)
+    srv = None
+    bound_port = None
+    for port in range(port_start, min(port_start + 24, 65536)):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
+            s.bind((WORKPULSE_IPC_HOST, port))
+            bound_port = port
+            srv = s
+            break
+        except OSError:
             s.close()
+    if srv is None:
+        try:
+            os.close(lock_fd)
         except Exception:
             pass
+        logging.error("Could not bind WorkPulse IPC port (range exhausted).")
+        sys.exit(1)
+
+    try:
+        os.ftruncate(lock_fd, 0)
+        os.write(lock_fd, f"{os.getpid()}\n{bound_port}\n{token}\n".encode("utf-8"))
+        try:
+            os.fsync(lock_fd)
+        except Exception:
+            pass
+    except OSError as e:
+        logging.warning("Could not write instance state: %s", e)
+
+    srv.listen(8)
+    root._workpulse_ipc_lock_fd = lock_fd  # noqa: SLF001
+    root._workpulse_ipc_srv = srv  # noqa: SLF001
+    root._workpulse_ipc_token = token  # noqa: SLF001
+
+    def _handle_open_gui():
+        try:
+            root.deiconify()
+            root.lift()
+            root.focus_force()
+        except Exception:
+            pass
+        ag = _current_agent[0]
+        if ag:
+            ag.open_gui()
+        else:
+            sw = WorkPulseStatusWindow.instance
+            if sw:
+                try:
+                    sw.lift_to_front()
+                except Exception:
+                    pass
+
+    def _handle_stop():
+        ag = _current_agent[0]
+        if ag:
+            ag.stop()
+        try:
+            root.quit()
+        except Exception:
+            pass
+
+    def _ipc_loop():
+        try:
+            tok = token
+            while True:
+                srv.settimeout(1.0)
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                try:
+                    data = conn.recv(4096)
+                    cmd = _ipc_parse_command(data, tok)
+                    if cmd == "OPEN_GUI":
+                        conn.sendall(b"OK\n")
+                        root.after(0, _handle_open_gui)
+                    elif cmd == "STOP":
+                        conn.sendall(b"OK\n")
+                        root.after(0, _handle_stop)
+                    else:
+                        conn.sendall(b"NO\n")
+                except Exception as e:
+                    logging.error("IPC client error: %s", e)
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        except Exception as e:
+            logging.error("IPC error: %s", e)
+        finally:
+            try:
+                srv.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=_ipc_loop, daemon=True).start()
+    return "run"
 
 
 def send_stop_signal() -> bool:
     """Connect to running agent and send STOP. Returns True if agent was running."""
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(2.0)
-        s.connect(("127.0.0.1", 54321))
-        s.sendall(b"STOP")
-        s.close()
-        return True
-    except (ConnectionRefusedError, socket.timeout, OSError):
+    st = _read_instance_state(_workpulse_instance_state_path())
+    if not st:
         return False
-    finally:
-        try:
-            s.close()
-        except Exception:
-            pass
-
-
-# Module-level ref for atexit/signal handlers to send agent_stop on abrupt exit
-_current_agent: list = [None]  # [DesktopAgent]
-_agent_stop_sent: list = [False]  # avoid double-send when signal + atexit both fire
+    _, port, token = st
+    return _ipc_send_with_ack(WORKPULSE_IPC_HOST, port, token, "STOP")
 
 
 def _send_agent_stop_from_config():
@@ -1604,6 +2607,7 @@ if __name__ == "__main__":
             print("WorkPulse Agent\n")
             print("  (no args)                    Start with GUI login")
             print("  <API_URL> <TOKEN> <ATT_ID>   Headless: skip GUI, use provided creds")
+            print("  Env WORKPULSE_API_URL        Override default API base (else https://api.projectsoftware.com/api/v1)")
             print("  --stop, -s                   Stop the running agent")
             print("  --help, -h                   Show this help")
             sys.exit(0)
@@ -1619,10 +2623,6 @@ if __name__ == "__main__":
         signal.signal(signal.SIGINT, _signal_handler)
     except (ValueError, OSError):
         pass  # not all signals available on all platforms
-
-    if getattr(sys, "frozen", False):
-        if not safe_single_instance_check():
-            sys.exit(0)
 
     agent = DesktopAgent()
 
@@ -1659,6 +2659,12 @@ if __name__ == "__main__":
                 pass
             sys.exit(0)
         raise
+
+    _ipc_mode = start_workpulse_ipc_server(root)
+    if _ipc_mode == "exit_ok":
+        sys.exit(0)
+    if _ipc_mode == "exit_err":
+        sys.exit(1)
 
     def on_success(authenticated_agent: DesktopAgent):
         start_agent_thread(authenticated_agent, root)

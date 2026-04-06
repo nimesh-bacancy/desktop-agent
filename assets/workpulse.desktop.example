@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=WorkPulse Agent
+Comment=Desktop time tracking for HRMS
+Exec=/home/you/HRMS/agent/dist/WorkPulseAgent
+Icon=/home/you/HRMS/agent/dist/workpulse_icon.png
+Terminal=false
+Type=Application
+Categories=Office;GTK;

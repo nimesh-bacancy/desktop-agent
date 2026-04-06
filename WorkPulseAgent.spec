@@ -1,7 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 # Certifi path resolved at build time — works on Windows, Linux, macOS
 import certifi
+import os
 import sys
+from pathlib import Path
+
+# App icon (Windows/macOS show it on the .exe / app; Linux ELF may ignore)
+_spec_dir = Path(SPEC).resolve().parent
+_app_icon = _spec_dir / "assets" / "workpulse.ico"
+if not _app_icon.is_file():
+    _app_icon = None
 
 # Exclude pystray/GTK on Linux — often causes segfault in PyInstaller builds
 _excludes = []
@@ -13,7 +21,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[(certifi.where(), 'certifi')],
-    hiddenimports=['storage'],
+    hiddenimports=['storage', 'pyotp'],  # pyotp: 2FA verify; storage: dynamic import in main
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -42,4 +50,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(_app_icon) if _app_icon else None,
 )

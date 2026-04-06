@@ -1,6 +1,7 @@
 pynput==1.7.6
 mss==9.0.1
 requests==2.31.0
+pyotp==2.9.0
 certifi>=2024.1
 
 pystray==0.19.5
